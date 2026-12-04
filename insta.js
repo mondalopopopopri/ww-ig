@@ -1,457 +1,481 @@
-export default {
-  async fetch(request, env, ctx) {
-    return handle(request);
-  }
-};
+# app.py
+import os
+import re
+import json
+import time
+import random
+import requests
+from datetime import datetime, timedelta
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from flask import Flask, request, jsonify
+from threading import Lock
 
-var CORS = {
-  "Access-Control-Allow-Origin": "*",
-  "Access-Control-Allow-Methods": "GET, OPTIONS",
-  "Access-Control-Allow-Headers": "Content-Type",
-  "Access-Control-Max-Age": "86400"
-};
+app = Flask(__name__)
 
-function j(o, s) {
-  return new Response(JSON.stringify(o, null, 2), {
-    status: s || 200,
-    headers: { "Content-Type": "application/json", ...CORS }
-  });
+# ==================== CONFIG ====================
+VALIDITY_DAYS = 30
+DAILY_LIMIT = 480
+PROXY_REFRESH_INTERVAL = 600      # refresh proxy list every 10 min
+PROXY_VALIDATE_TIMEOUT = 5        # seconds to test a proxy
+PROXY_VALIDATE_WORKERS = 40       # parallel test threads
+PROXY_MAX_POOL = 400              # keep max live proxies
+PROXY_DEAD_RETRY = 120            # re-check dead proxies after 2 min
+
+TG_NUM_API = "https://tg-num-api.noobster11001.workers.dev/v1/lookup"
+DEEP_API   = "https://deep-osint-api.noobster11001.workers.dev/v1/lookup"
+
+KEYS_DB = {}
+RATE_DB = {}
+
+PROXY_STATE = {
+    "live": [],           # validated working proxies (ip:port)
+    "dead": set(),        # failed proxies
+    "last_fetch": 0,
+    "index": 0,
+    "refreshing": False,
 }
+LOCK = Lock()
 
-function safeNum(v) { return typeof v === "number" ? v : null; }
-function safeStr(v) { return typeof v === "string" && v.length > 0 ? v : null; }
-function safeBool(v) { return typeof v === "boolean" ? v : false; }
 
-function genId() { return "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx".replace(/[xy]/g, function(c) { var r = Math.random() * 16 | 0, v = c === "x" ? r : (r & 0x3 | 0x8); return v.toString(16); }); }
+# ==================== PROXY SOURCES ====================
+PROXY_URLS = [
+    # APIs (TXT)
+    "https://api.proxyscrape.com/v2/?request=displayproxies&protocol=http&timeout=10000&country=all&ssl=all&anonymity=all",
+    "https://api.proxyscrape.com/v4/free-proxy-list/get?request=displayproxies&protocol=http&timeout=10000",
+    "https://api.proxyscrape.com/?request=displayproxies&proxytype=http",
+    "https://www.proxy-list.download/api/v1/get?type=http",
+    "http://pubproxy.com/api/proxy?limit=50&format=txt&http=true",
 
-async function getApiHeaders(name) {
-  var ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
-  var cookieStr = "";
-  var csrf = "";
-  var mid = "";
-  var failCount = 0;
-  var htmlText = "";
-  while (failCount < 2) {
-    try {
-      var url = failCount === 0 ? "https://www.instagram.com/" : "https://www.instagram.com/" + encodeURIComponent(name) + "/";
-      var htmlRes = await fetch(url, {
-        headers: { "User-Agent": ua, "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8", "Accept-Language": "en-US,en;q=0.9", "Origin": "https://www.instagram.com", "Sec-Fetch-Dest": "document", "Sec-Fetch-Mode": "navigate", "Sec-Fetch-Site": "none", "Upgrade-Insecure-Requests": "1" },
-        redirect: "follow"
-      });
-      var sc = htmlRes.headers.get("set-cookie") || "";
-      if (!sc) {
-        var allHeaders = "";
-        htmlRes.headers.forEach(function(v, k) { allHeaders += k + ": " + v + "\n"; });
-        sc = allHeaders.match(/set-cookie[^:]*:\s*([^\n]+)/i);
-        sc = sc ? sc[1] : "";
-      }
-      var mCsrf = sc.match(/csrftoken=([^;]+)/);
-      var mMid = sc.match(/mid=([^;]+)/);
-      if (mCsrf) csrf = mCsrf[1];
-      if (mMid) mid = mMid[1];
-      if (mid) cookieStr = "mid=" + mid + "; ";
-      if (csrf) cookieStr += "csrftoken=" + csrf + "; ";
-      if (!csrf) {
-        htmlText = await htmlRes.text();
-        var csrfMatch = htmlText.match(/csrf_token["']?\s*[:=]\s*["']([^"']+)/);
-        if (csrfMatch) { csrf = csrfMatch[1]; cookieStr += "csrftoken=" + csrf + "; "; }
-      }
-    } catch (e) {}
-    if (csrf) break;
-    failCount++;
-  }
-  var deviceId = genId().toUpperCase();
-  var sessionId = Math.random().toString(36).substring(2, 8) + ":" + Math.random().toString(36).substring(2, 8) + ":" + Math.random().toString(36).substring(2, 8);
-  var headers = {
-    "User-Agent": ua, "x-ig-app-id": "936619743392459", "x-csrftoken": csrf || "missing",
-    "x-requested-with": "XMLHttpRequest", "Accept": "*/*", "Accept-Language": "en-US,en;q=0.9",
-    "x-web-device-id": deviceId, "x-web-session-id": sessionId, "x-ig-max-touch-points": "0",
-    "Sec-Fetch-Dest": "empty", "Sec-Fetch-Mode": "cors", "Sec-Fetch-Site": "same-origin",
-    "Origin": "https://www.instagram.com",
-    "Sec-Ch-Ua": '"Google Chrome";v="126", "Chromium";v="126", "Not)A;Brand";v="24"',
-    "Sec-Ch-Ua-Mobile": "?0", "Sec-Ch-Ua-Platform": '"Windows"',
-    "Referer": "https://www.instagram.com/" + name + "/",
-  };
-  if (cookieStr) headers["Cookie"] = cookieStr.trim();
-  return headers;
-}
+    # APIs (JSON)
+    "https://api.proxifly.dev/proxy?protocol=http&limit=50",
+    "https://api.getproxylist.com/proxy?protocol=http",
 
-function xMusic(src) {
-  if (!src) return null;
-  var mi = src.music_info || (src.clips_metadata && src.clips_metadata.music_info) || src.music_metadata;
-  if (!mi) return null;
-  return {
-    id: safeStr(mi.music_asset_id || mi.audio_asset_id), title: safeStr(mi.music_name), artist: safeStr(mi.artist_name),
-    album: safeStr(mi.album_name), duration_ms: safeNum(mi.duration_ms), is_original: safeBool(mi.is_original_audio),
-    original_sound: mi.original_sound_info ? { username: safeStr(mi.original_sound_info.username), full_name: safeStr(mi.original_sound_info.full_name), profile_pic: safeStr(mi.original_sound_info.profile_pic_url), is_verified: safeBool(mi.original_sound_info.is_verified) } : null,
-    cover_art: safeStr(mi.cover_art_url || mi.album_cover_url), uri: safeStr(mi.uri || mi.progressive_share_url), upbeat: safeStr(mi.upbeat_type),
-    providers: mi.music_consumption_info ? mi.music_consumption_info.map(function(p) { return { id: safeStr(p.audio_asset_id), provider: safeStr(p.provider), display_name: safeStr(p.display_name) }; }) : null
-  };
-}
+    # GitHub raw
+    "https://raw.githubusercontent.com/TheSpeedX/SOCKS-List/master/http.txt",
+    "https://raw.githubusercontent.com/ShiftyTR/Proxy-List/master/http.txt",
+    "https://raw.githubusercontent.com/opsxcq/proxy-list/master/list.txt",
+    "https://raw.githubusercontent.com/almighty-uncle/Proxy-List/main/HTTP.txt",
+    "https://raw.githubusercontent.com/hookzof/socks5_list/master/proxy.txt",
 
-function xLoc(loc) {
-  if (!loc || !loc.name) return null;
-  return { id: safeStr(loc.id), name: safeStr(loc.name), slug: safeStr(loc.slug), address: safeStr(loc.address), city: safeStr(loc.city), short_name: safeStr(loc.short_name), phone: safeStr(loc.phone), website: safeStr(loc.website), latitude: safeNum(loc.lat), longitude: safeNum(loc.lng) };
-}
+    # HTML pages
+    "https://free-proxy-list.net/",
+    "https://www.sslproxies.org/",
+    "https://www.us-proxy.org/",
+    "https://www.socks-proxy.net/",
+    "https://www.proxy-list.org/download.php?list=proxy",
+    "https://spys.one/en/free-proxy-list/",
+]
 
-function xSponsor(arr) {
-  if (!arr || !arr.length) return null;
-  var s = arr[0];
-  return { id: safeStr(s.id || s.sponsor_id), username: safeStr(s.username), full_name: safeStr(s.full_name), profile_pic: safeStr(s.profile_pic_url) };
-}
+IP_PORT_RE = re.compile(r'\b(?:\d{1,3}\.){3}\d{1,3}:\d+\b')
+STRICT_RE = re.compile(r'^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}:\d+$')
 
-function xVids(vv) {
-  if (!vv || !Array.isArray(vv) || !vv.length) return null;
-  return vv.map(function(v) { return { url: safeStr(v.url), width: safeNum(v.width), height: safeNum(v.height), type: safeStr(v.type), bitrate: safeNum(v.bitrate), id: safeStr(v.id) }; });
-}
 
-function xImgs(iv) {
-  if (!iv || !iv.candidates || !iv.candidates.length) return null;
-  return iv.candidates.map(function(c) { return { url: safeStr(c.url), width: safeNum(c.width), height: safeNum(c.height) }; });
-}
+# ==================== PROXY FETCH (port of PHP code) ====================
+def _fetch_one_url(url: str):
+    """Fetch single URL and extract proxy strings."""
+    out = []
+    try:
+        r = requests.get(
+            url,
+            timeout=6,
+            verify=False,
+            allow_redirects=True,
+            headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"},
+        )
+        if r.status_code != 200 or not r.text:
+            return out
 
-function xCarousel(items) {
-  if (!items || !items.length) return null;
-  return items.map(function(c) {
-    var url = safeStr(c.display_url || ((c.image_versions2 && c.image_versions2.candidates && c.image_versions2.candidates[0] && c.image_versions2.candidates[0].url)));
-    return {
-      id: safeStr(c.id), type: c.media_type === 2 ? "video" : c.media_type === 1 ? "photo" : "unknown",
-      display_url: url, video_url: safeStr(c.video_url), video_versions: xVids(c.video_versions), image_versions: xImgs(c.image_versions2),
-      thumbnail: safeStr(c.thumbnail_src), alt_text: safeStr(c.alt_text || c.accessibility_caption),
-      caption: c.caption ? safeStr(c.caption.text) : null, taken_at: safeNum(c.taken_at), music: xMusic(c),
-      product_type: safeStr(c.product_type), video_duration: safeNum(c.video_duration), has_audio: safeBool(c.has_audio)
-    };
-  });
-}
+        text = r.text
+        low = text.lower()
 
-function xPost(n) {
-  var t = n.__typename;
-  var type = t === "GraphImage" ? "photo" : t === "GraphVideo" ? "video" : t === "GraphSidecar" ? "carousel" : t === "GraphReel" ? "reel" : (t || "unknown").replace("Graph", "").toLowerCase();
-  
-  var carouselData = n.carousel_media;
-  if ((!carouselData || !carouselData.length) && n.edge_sidecar_to_children && n.edge_sidecar_to_children.edges) {
-    carouselData = n.edge_sidecar_to_children.edges.map(function(e) { return e.node; });
-  }
-  var carousel = xCarousel(carouselData);
+        # HTML page → regex extract
+        if "<html" in low or "<body" in low:
+            out.extend(IP_PORT_RE.findall(text))
+            return out
 
-  var capText = "";
-  if (n.edge_media_to_caption && n.edge_media_to_caption.edges && n.edge_media_to_caption.edges[0] && n.edge_media_to_caption.edges[0].node) capText = n.edge_media_to_caption.edges[0].node.text || "";
-  else if (n.caption && n.caption.text) capText = n.caption.text;
-  else if (typeof n.caption === "string") capText = n.caption;
+        # Try JSON
+        try:
+            data = json.loads(text)
+            if isinstance(data, dict):
+                if "proxy" in data and isinstance(data["proxy"], str):
+                    out.append(data["proxy"])
+                if "data" in data and isinstance(data["data"], list):
+                    for it in data["data"]:
+                        if isinstance(it, dict) and "ip" in it and "port" in it:
+                            out.append(f"{it['ip']}:{it['port']}")
+                if "proxies" in data and isinstance(data["proxies"], list):
+                    for p in data["proxies"]:
+                        if isinstance(p, str):
+                            out.append(p)
+                        elif isinstance(p, dict) and "ip" in p and "port" in p:
+                            out.append(f"{p['ip']}:{p['port']}")
+            elif isinstance(data, list):
+                for it in data:
+                    if isinstance(it, str):
+                        out.append(it)
+                    elif isinstance(it, dict) and "ip" in it and "port" in it:
+                        out.append(f"{it['ip']}:{it['port']}")
+            return out
+        except (ValueError, TypeError):
+            pass
 
-  var thumbSrc = safeStr(n.thumbnail_src);
-  if (!thumbSrc && n.image_versions2 && n.image_versions2.candidates && n.image_versions2.candidates[0]) thumbSrc = safeStr(n.image_versions2.candidates[0].url);
-  
-  var imgVersions = xImgs(n.image_versions2);
-  if (!imgVersions && n.display_url) {
-    imgVersions = [{ url: safeStr(n.display_url), width: safeNum(n.dimensions ? n.dimensions.width : null), height: safeNum(n.dimensions ? n.dimensions.height : null) }];
-  }
+        # Plain text → line by line
+        for line in text.splitlines():
+            line = line.strip()
+            if line and ":" in line:
+                out.append(line)
+        return out
 
-  var vidVersions = xVids(n.video_versions);
-  var vidUrl = safeStr(n.video_url);
-  if (!vidVersions && vidUrl && n.dimensions) {
-    vidVersions = [{ url: vidUrl, width: safeNum(n.dimensions.width), height: safeNum(n.dimensions.height), type: "mp4", bitrate: null, id: null }];
-  }
+    except Exception:
+        return out
 
-  var topComments = [];
-  if (n.edge_media_to_parent_comment && n.edge_media_to_parent_comment.edges) {
-    topComments = n.edge_media_to_parent_comment.edges.slice(0, 3).map(function(ce) {
-      return {
-        id: safeStr(ce.node.id), text: safeStr(ce.node.text), created_at: safeNum(ce.node.created_at),
-        created_at_iso: ce.node.created_at ? new Date(ce.node.created_at * 1000).toISOString() : null,
-        likes: safeNum(ce.node.edge_liked_by ? ce.node.edge_liked_by.count : null),
-        owner: { id: safeStr(ce.node.owner.id), username: safeStr(ce.node.owner.username), profile_pic: safeStr(ce.node.owner.profile_pic_url), is_verified: safeBool(ce.node.owner.is_verified) }
-      };
-    });
-  }
 
-  var taggedUsers = null;
-  if (n.edge_media_to_tagged_user && n.edge_media_to_tagged_user.edges) {
-    taggedUsers = n.edge_media_to_tagged_user.edges.map(function(tu) {
-      var tuNode = tu.node;
-      return {
-        id: safeStr(tuNode.user ? tuNode.user.id : null),
-        username: safeStr(tuNode.user ? tuNode.user.username : null),
-        full_name: safeStr(tuNode.user ? tuNode.user.full_name : null),
-        is_verified: safeBool(tuNode.user ? tuNode.user.is_verified : false),
-        x: safeNum(tuNode.x), y: safeNum(tuNode.y)
-      };
-    });
-  }
+def fetch_live_proxies():
+    """Parallel fetch all URLs, dedupe, validate format."""
+    collected = []
+    with ThreadPoolExecutor(max_workers=len(PROXY_URLS)) as ex:
+        futures = {ex.submit(_fetch_one_url, u): u for u in PROXY_URLS}
+        for f in as_completed(futures):
+            try:
+                collected.extend(f.result())
+            except Exception:
+                pass
 
-  var coauthors = null;
-  if (n.coauthor_producers && n.coauthor_producers.length) {
-    coauthors = n.coauthor_producers.map(function(ca) {
-      return { id: safeStr(ca.id), username: safeStr(ca.username), full_name: safeStr(ca.full_name), profile_pic: safeStr(ca.profile_pic_url), is_verified: safeBool(ca.is_verified) };
-    });
-  }
+    # Strict validate + dedupe
+    seen = set()
+    cleaned = []
+    for p in collected:
+        p = p.strip()
+        if STRICT_RE.match(p) and p not in seen:
+            seen.add(p)
+            cleaned.append(p)
+    return cleaned
 
-  var clipsMusic = null;
-  if (n.clips_music_attribution_info) {
-    clipsMusic = {
-      artist_name: safeStr(n.clips_music_attribution_info.artist_name),
-      song_name: safeStr(n.clips_music_attribution_info.song_name),
-      uses_original_audio: safeBool(n.clips_music_attribution_info.uses_original_audio),
-      should_mute_audio: safeBool(n.clips_music_attribution_info.should_mute_audio),
-      should_mute_audio_reason: safeStr(n.clips_music_attribution_info.should_mute_audio_reason),
-      audio_id: safeStr(n.clips_music_attribution_info.audio_id)
-    };
-  }
 
-  var thumbResources = null;
-  if (n.thumbnail_resources && Array.isArray(n.thumbnail_resources)) {
-    thumbResources = n.thumbnail_resources.map(function(tr) {
-      return { url: safeStr(tr.src), width: safeNum(tr.config_width), height: safeNum(tr.config_height) };
-    });
-  }
+def _test_proxy(proxy_str: str) -> bool:
+    """Quick test: can this proxy reach the deep API host?"""
+    try:
+        r = requests.get(
+            "http://httpbin.org/ip",
+            proxies={"http": f"http://{proxy_str}", "https": f"http://{proxy_str}"},
+            timeout=PROXY_VALIDATE_TIMEOUT,
+            headers={"User-Agent": "Mozilla/5.0"},
+        )
+        return r.status_code == 200
+    except Exception:
+        return False
 
-  var sharingFriction = null;
-  if (n.sharing_friction_info) {
-    sharingFriction = {
-      should_have_sharing_friction: safeBool(n.sharing_friction_info.should_have_sharing_friction),
-      bloks_app_url: safeStr(n.sharing_friction_info.bloks_app_url)
-    };
-  }
 
-  var dashInfo = null;
-  if (n.dash_info) {
-    dashInfo = {
-      is_dash_eligible: safeBool(n.dash_info.is_dash_eligible),
-      video_dash_manifest: safeStr(n.dash_info.video_dash_manifest),
-      number_of_qualities: safeNum(n.dash_info.number_of_qualities)
-    };
-  }
+def refresh_proxies_if_needed(force=False):
+    """Fetch + validate proxy list if stale (or force)."""
+    with LOCK:
+        if PROXY_STATE["refreshing"]:
+            return
+        age = time.time() - PROXY_STATE["last_fetch"]
+        if not force and age < PROXY_REFRESH_INTERVAL and PROXY_STATE["live"]:
+            return
+        PROXY_STATE["refreshing"] = True
 
-  var htMatch = capText.match(/#[\w]+/g);
-  return {
-    id: safeStr(n.id), shortcode: safeStr(n.shortcode), type: type, display_url: safeStr(n.display_url), thumbnail_src: thumbSrc,
-    thumbnail_tall_src: safeStr(n.thumbnail_tall_src), thumbnail_resources: thumbResources,
-    image_versions: imgVersions, video_url: vidUrl, video_versions: vidVersions,
-    dimensions: n.dimensions ? { width: safeNum(n.dimensions.width), height: safeNum(n.dimensions.height) } : null,
-    caption: safeStr(capText), caption_is_edited: safeBool(n.caption_is_edited),
-    taken_at: safeNum(n.taken_at_timestamp), taken_at_iso: n.taken_at_timestamp ? new Date(n.taken_at_timestamp * 1000).toISOString() : null,
-    expiring_at: safeNum(n.expiring_at),
-    likes: safeNum(n.edge_media_preview_like ? n.edge_media_preview_like.count : (n.edge_liked_by ? n.edge_liked_by.count : n.like_count)),
-    comments: safeNum(n.edge_media_to_comment ? n.edge_media_to_comment.count : n.comment_count),
-    views: safeNum(n.video_view_count || n.view_count), plays: safeNum(n.play_count), impressions: safeNum(n.impressions), reach: safeNum(n.reach), saves: safeNum(n.saved_count),
-    like_and_view_counts_disabled: safeBool(n.like_and_view_counts_disabled),
-    music: xMusic(n), location: xLoc(n.location), carousel_media: carousel, carousel_count: carousel ? carousel.length : null,
-    alt_text: safeStr(n.accessibility_caption), is_paid_partnership: safeBool(n.is_paid_partnership),
-    sponsor: xSponsor(n.sponsor_tags) || xSponsor(n.edge_media_to_sponsored_user ? n.edge_media_to_sponsored_user.edges.map(function(e) { return e.node; }) : null),
-    product_type: safeStr(n.product_type), commerciality_status: safeStr(n.commerciality_status),
-    shopping: n.shopping ? { product_type: safeStr(n.shopping.product_type), is_product_pin: safeBool(n.shopping.is_product_pin), product_id: safeStr(n.shopping.product_id) } : null,
-    is_video: safeBool(n.is_video), has_audio: safeBool(n.has_audio), video_duration: safeNum(n.video_duration),
-    has_upcoming_event: safeBool(n.has_upcoming_event),
-    dash_info: dashInfo,
-    coauthor: coauthors, tagged_users: taggedUsers,
-    clips_music: clipsMusic,
-    title: safeStr(n.title), comments_disabled: safeBool(n.comments_disabled || n.commenting_disabled_for_viewer),
-    viewer_has_liked: safeBool(n.viewer_has_liked), viewer_has_saved: safeBool(n.viewer_has_saved), viewer_can_reshare: safeBool(n.viewer_can_reshare),
-    pinned: Array.isArray(n.pinned_for_users) && n.pinned_for_users.length > 0,
-    sharing_friction: sharingFriction,
-    media_preview: safeStr(n.media_preview),
-    fact_check: n.fact_check_overall_rating ? { overall_rating: safeStr(n.fact_check_overall_rating), information: n.fact_check_information ? n.fact_check_information.map(function(fi) { return { text: safeStr(fi.text), url: safeStr(fi.url) }; }) : null } : null,
-    top_comments: topComments, hashtags: htMatch && htMatch.length > 0 ? htMatch : null
-  };
-}
+    try:
+        print("[PROXY] Fetching live proxy list...")
+        raw = fetch_live_proxies()
+        print(f"[PROXY] Scraped {len(raw)} raw proxies, validating...")
 
-function xBioLinks(links) {
-  if (!links || !Array.isArray(links) || !links.length) return null;
-  return links.map(function(l) {
-    var url = safeStr(l.url);
-    if (!url && l.pathname) url = "https://www.instagram.com" + l.pathname;
-    return { url: url, lynx_url: safeStr(l.lynx_url), title: safeStr(l.title), icon_url: safeStr(l.icon_url), is_pinned: safeBool(l.is_pinned), link_type: safeStr(l.link_type) };
-  });
-}
+        # Shuffle to avoid always testing the same ones
+        random.shuffle(raw)
+        raw = raw[: PROXY_MAX_POOL * 3]  # test a slice
 
-function xProfile(u) {
-  var blResult = xBioLinks(u.bio_links);
-  if (!blResult && u.link_in_bio_style && u.link_in_bio_style.link_in_bio_links) blResult = xBioLinks(u.link_in_bio_style.link_in_bio_links);
-  var hdPics = null;
-  if (u.hd_profile_pic_versions) hdPics = u.hd_profile_pic_versions.map(function(v) { return { url: safeStr(v.url), width: safeNum(v.width), height: safeNum(v.height) }; });
-  var aboutObj = null;
-  if (u.about) {
-    aboutObj = { about_text: safeStr(u.about.about_text), public_email: safeStr(u.about.public_email), public_phone_number: safeStr(u.about.public_phone_number), biography_entities: null };
-    if (u.about.biography_entities) aboutObj.biography_entities = u.about.biography_entities.map(function(e) { return { entity_name: safeStr(e.entity_name), entity_type: safeStr(e.entity_type) }; });
-  }
-  var pageInfo = null;
-  if (u.edge_owner_to_timeline_media && u.edge_owner_to_timeline_media.page_info) pageInfo = { has_next_page: safeBool(u.edge_owner_to_timeline_media.page_info.has_next_page), end_cursor: safeStr(u.edge_owner_to_timeline_media.page_info.end_cursor) };
+        live = []
+        with ThreadPoolExecutor(max_workers=PROXY_VALIDATE_WORKERS) as ex:
+            futures = {ex.submit(_test_proxy, p): p for p in raw}
+            for f in as_completed(futures):
+                p = futures[f]
+                try:
+                    if f.result():
+                        live.append(p)
+                        if len(live) >= PROXY_MAX_POOL:
+                            break
+                except Exception:
+                    pass
 
-  var bioEntities = null;
-  if (u.biography_with_entities && u.biography_with_entities.entities) {
-    bioEntities = u.biography_with_entities.entities.map(function(e) { return { name: safeStr(e.entity_name || e.name), type: safeStr(e.entity_type || e.type), offset: safeNum(e.offset), length: safeNum(e.length) }; });
-  }
+        with LOCK:
+            if live:
+                PROXY_STATE["live"] = live
+                PROXY_STATE["dead"].clear()
+                PROXY_STATE["index"] = 0
+            PROXY_STATE["last_fetch"] = time.time()
 
-  var mutualFollowers = null;
-  if (u.edge_mutual_followed_by) mutualFollowers = { count: safeNum(u.edge_mutual_followed_by.count) };
+        print(f"[PROXY] Live proxies ready: {len(live)}")
 
-  var relatedProfiles = null;
-  if (u.edge_related_profiles && u.edge_related_profiles.edges) {
-    relatedProfiles = u.edge_related_profiles.edges.map(function(e) { return { id: safeStr(e.node.id), username: safeStr(e.node.username), full_name: safeStr(e.node.full_name), profile_pic: safeStr(e.node.profile_pic_url), is_verified: safeBool(e.node.is_verified) }; });
-  }
+    finally:
+        with LOCK:
+            PROXY_STATE["refreshing"] = False
 
-  return {
-    id: safeStr(u.id), pk: safeStr(u.pk), fbid: safeStr(u.fbid), username: safeStr(u.username), full_name: safeStr(u.full_name),
-    biography: safeStr(u.biography), biography_with_entities: bioEntities, bio_links: blResult, external_url: safeStr(u.external_url), external_url_linkshimmed: safeStr(u.external_url_linkshimmed),
-    profile_pic_url: safeStr(u.profile_pic_url_hd || u.profile_pic_url), profile_pic_url_hd: safeStr(u.profile_pic_url_hd), hd_profile_pic_versions: hdPics,
-    is_verified: safeBool(u.is_verified), is_verified_by_mv4b: safeBool(u.is_verified_by_mv4b), is_private: safeBool(u.is_private),
-    followers: safeNum(u.edge_followed_by ? u.edge_followed_by.count : null), following: safeNum(u.edge_follow ? u.edge_follow.count : null),
-    followers_viewer: safeBool(u.followed_by_viewer), follows_viewer: safeBool(u.follows_viewer), requested_by_viewer: safeBool(u.requested_by_viewer), has_requested_viewer: safeBool(u.has_requested_viewer),
-    posts: safeNum(u.edge_owner_to_timeline_media ? u.edge_owner_to_timeline_media.count : null), highlight_reel_count: safeNum(u.highlight_reel_count),
-    is_business_account: safeBool(u.is_business_account), is_professional_account: safeBool(u.is_professional_account),
-    category_name: safeStr(u.category_name), overall_category_name: safeStr(u.overall_category_name), category_enum: safeStr(u.category_enum),
-    business_email: safeStr(u.business_email), business_phone_number: safeStr(u.business_phone_number), business_contact_method: safeStr(u.business_contact_method), business_address_json: safeStr(u.business_address_json),
-    pronouns: safeStr(u.pronouns), about: aboutObj,
-    is_embeds_disabled: safeBool(u.is_embeds_disabled), is_joined_recently: safeBool(u.is_joined_recently), is_regulated_c18: safeBool(u.is_regulated_c18),
-    blocked_by_viewer: safeBool(u.blocked_by_viewer), restricted_by_viewer: safeBool(u.restricted_by_viewer), has_blocked_viewer: safeBool(u.has_blocked_viewer),
-    country_block: safeBool(u.country_block), eimu_id: safeStr(u.eimu_id),
-    has_clips: safeBool(u.has_clips), has_guides: safeBool(u.has_guides), has_channel: safeBool(u.has_channel), has_ar_effects: safeBool(u.has_ar_effects), has_onboarded_to_text_post_app: safeBool(u.has_onboarded_to_text_post_app),
-    hide_like_and_view_counts: safeBool(u.hide_like_and_view_counts), show_account_transparency_details: safeBool(u.show_account_transparency_details),
-    is_supervision_enabled: safeBool(u.is_supervision_enabled), is_supervised_user: safeBool(u.is_supervised_user), is_supervised_by_viewer: safeBool(u.is_supervised_by_viewer), is_guardian_of_viewer: safeBool(u.is_guardian_of_viewer),
-    should_show_category: safeBool(u.should_show_category), should_show_public_contacts: safeBool(u.should_show_public_contacts),
-    transparency_label: safeStr(u.transparency_label), transparency_product: safeStr(u.transparency_product),
-    ai_agent: u.ai_agent_type ? { type: safeStr(u.ai_agent_type), owner_username: safeStr(u.ai_agent_owner_username) } : null,
-    pinned_channels_list_count: safeNum(u.pinned_channels_list_count),
-    mutual_followers: mutualFollowers, related_profiles: relatedProfiles,
-    fb_profile_biolink: safeStr(u.fb_profile_biolink),
-    feed_edge: { count: safeNum(u.edge_owner_to_timeline_media ? u.edge_owner_to_timeline_media.count : null), page_info: pageInfo }
-  };
-}
 
-function xHighlights(edges) {
-  if (!edges || !edges.length) return null;
-  return edges.map(function(h) {
-    var reel = h.node;
-    var items = (reel.highlight_reel_items || []).map(function(it) {
-      return {
-        id: safeStr(it.id), type: it.media_type === 2 ? "video" : "photo",
-        display_url: safeStr(((it.image_versions2 && it.image_versions2.candidates && it.image_versions2.candidates[0] && it.image_versions2.candidates[0].url) || it.display_url)),
-        video_url: safeStr(((it.video_versions && it.video_versions[0] && it.video_versions[0].url) || it.video_url)),
-        video_duration: safeNum(it.video_duration), expiring_at: safeNum(it.expiring_at),
-        caption: it.caption ? safeStr(it.caption.text) : null, music: xMusic(it),
-        taken_at: safeNum(it.taken_at_timestamp), thumbnail: safeStr(it.thumbnail_src),
-        product_type: safeStr(it.product_type)
-      };
-    });
-    return {
-      id: safeStr(reel.id), title: safeStr(reel.title), item_count: items.length, items: items,
-      cover: safeStr(reel.cover_media ? (reel.cover_media.cropped_image_version ? reel.cover_media.cropped_image_version.url : null) : null)
-    };
-  });
-}
+# ==================== PROXY PICK / ROTATE ====================
+def get_next_proxy():
+    """Round-robin over live proxies. Returns proxy_str or None."""
+    with LOCK:
+        live = PROXY_STATE["live"]
+        if not live:
+            return None
+        n = len(live)
+        for _ in range(n):
+            idx = PROXY_STATE["index"] % n
+            PROXY_STATE["index"] = (PROXY_STATE["index"] + 1) % n
+            p = live[idx]
+            if p not in PROXY_STATE["dead"]:
+                return p
+        # All dead → clear and retry
+        PROXY_STATE["dead"].clear()
+        return live[0]
 
-function xStories(u) {
-  if (!u) return null;
-  var hasStory = safeBool(u.has_public_story);
-  var isLive = safeBool(u.is_live);
-  var reel = u.reel || {};
-  var items = [];
-  if (reel.latest_reel_media) {
-    var lrm = reel.latest_reel_media;
-    items.push({
-      id: safeStr(lrm.id), type: lrm.media_type === 2 ? "video" : "photo",
-      display_url: safeStr(lrm.display_url), video_url: safeStr(lrm.video_url),
-      video_duration: safeNum(lrm.video_duration), expiring_at: safeNum(reel.expiring_at),
-      has_audio: safeBool(lrm.has_audio), music: xMusic(lrm),
-      taken_at: safeNum(lrm.taken_at_timestamp),
-      product_type: safeStr(lrm.product_type),
-      viewer_count: safeNum(lrm.viewer_count)
-    });
-  }
-  if (reel.items && Array.isArray(reel.items) && reel.items.length) {
-    items = reel.items.map(function(it) {
-      return {
-        id: safeStr(it.id), type: it.media_type === 2 ? "video" : "photo",
-        display_url: safeStr(it.display_url || ((it.image_versions2 && it.image_versions2.candidates && it.image_versions2.candidates[0] && it.image_versions2.candidates[0].url))),
-        video_url: safeStr(it.video_url || ((it.video_versions && it.video_versions[0] && it.video_versions[0].url))),
-        video_duration: safeNum(it.video_duration), expiring_at: safeNum(it.expiring_at || reel.expiring_at),
-        has_audio: safeBool(it.has_audio), music: xMusic(it),
-        taken_at: safeNum(it.taken_at_timestamp),
-        product_type: safeStr(it.product_type),
-        viewer_count: safeNum(it.viewer_count)
-      };
-    });
-  }
-  return { has_public_story: hasStory, is_live: isLive, expiring_at: safeNum(reel.expiring_at), id: safeStr(reel.id), items: items, items_count: items.length };
-}
 
-async function handle(req) {
-  var u = new URL(req.url);
-  if (req.method === "OPTIONS") return new Response(null, { status: 204, headers: CORS });
-  if (u.pathname === "/" || u.pathname === "") {
-    return j({ service: "Instagram Scraper v5.0", note: "Zero config. Copy, Paste, Deploy. Updated for 2026 API changes.", endpoints: { "/info?username=<name>": "Full profile + 12 posts (new fields: tagged_users, clips_music, ai_agent, fbid, etc)", "/info?username=<name>&posts=20&highlights=1&stories=1": "Everything with highlights & stories" } });
-  }
-  if (u.pathname !== "/info") return j({ error: "not_found" }, 404);
+def mark_proxy_dead(proxy_str: str):
+    with LOCK:
+        PROXY_STATE["dead"].add(proxy_str)
 
-  var name = u.searchParams.get("username");
-  if (!name) return j({ error: "missing_username", usage: "/info?username=<name>" }, 400);
 
-  var postCount = Math.min(parseInt(u.searchParams.get("posts")) || 12, 50);
-  var wantHL = u.searchParams.has("highlights");
-  var wantST = u.searchParams.has("stories");
+# ==================== FETCH WITH AUTO-REFRESH ====================
+def fetch_with_proxy_rotation(target_url: str, max_attempts: int = 25):
+    """
+    Try live proxies one-by-one. On fail → mark dead, pick NEW proxy (auto-refresh).
+    If pool exhausted → refresh proxy list from sources → retry.
+    If still nothing → direct fetch fallback.
+    """
+    attempts = 0
+    tried = set()
 
-  try {
-    var apiHeaders = await getApiHeaders(name);
-    var r = await fetch("https://i.instagram.com/api/v1/users/web_profile_info/?username=" + encodeURIComponent(name), { headers: apiHeaders });
-    var udata = null;
+    while attempts < max_attempts:
+        proxy = get_next_proxy()
 
-    if (r.status === 404) return j({ error: "not_found", username: name }, 404);
+        # No live proxies → fetch fresh pool
+        if not proxy:
+            print("[PROXY] Pool empty, forcing refresh...")
+            refresh_proxies_if_needed(force=True)
+            proxy = get_next_proxy()
+            if not proxy:
+                break
 
-    if (!r.ok) {
-      var htmlUid = "";
-      try {
-        var htmlR = await fetch("https://www.instagram.com/" + encodeURIComponent(name) + "/", { headers: { "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36", "Accept": "text/html", "Accept-Language": "en-US,en;q=0.9" }, redirect: "follow" });
-        if (htmlR.ok) { var htmlT = await htmlR.text(); var uidMatch = htmlT.match(/user_id["']?\s*[:=]\s*["']?(\d+)/); if (uidMatch) htmlUid = uidMatch[1]; }
-      } catch (e) {}
-      if (htmlUid) {
-        try {
-          var gqlR = await fetch("https://www.instagram.com/graphql/query/?query_id=9957820854288654&user_id=" + encodeURIComponent(htmlUid) + "&include_chaining=false&include_reel=true&include_suggested_users=false&include_logged_out_extras=true&include_live_status=false&include_highlight_reels=true", { headers: apiHeaders });
-          if (gqlR.ok) { var gqlD = await gqlR.json(); if (gqlD && gqlD.data && gqlD.data.user) { udata = gqlD.data.user; } }
-        } catch (e) {}
-      }
-      if (!udata) return j({ error: "instagram_http_error", code: r.status, username: name }, r.status);
-    } else {
-      var d = await r.json();
-      udata = d && d.data && d.data.user;
-    }
+        if proxy in tried:
+            # All unique proxies already tried
+            refresh_proxies_if_needed(force=True)
+            tried.clear()
 
-    if (udata && (!udata.edge_owner_to_timeline_media || !udata.edge_owner_to_timeline_media.edges)) {
-      try {
-        var uid2 = udata.pk || udata.id || udata.fbid;
-        if (uid2) {
-          var gqlR2 = await fetch("https://www.instagram.com/graphql/query/?query_id=9957820854288654&user_id=" + encodeURIComponent(uid2) + "&include_chaining=false&include_reel=true&include_suggested_users=false&include_logged_out_extras=true&include_live_status=false&include_highlight_reels=true", { headers: apiHeaders });
-          if (gqlR2.ok) { var gqlD2 = await gqlR2.json(); if (gqlD2 && gqlD2.data && gqlD2.data.user) { udata = Object.assign({}, udata, gqlD2.data.user); } }
-        }
-      } catch (e) {}
-    }
+        tried.add(proxy)
+        attempts += 1
 
-    if (!udata) return j({ error: "no_user_data" }, 500);
+        proxy_dict = {"http": f"http://{proxy}", "https": f"http://{proxy}"}
+        try:
+            r = requests.get(
+                target_url,
+                proxies=proxy_dict,
+                timeout=15,
+                headers={"User-Agent": "Mozilla/5.0 OSINT-Client"},
+            )
+            if r.status_code >= 400:
+                raise requests.HTTPError(f"HTTP {r.status_code}")
 
-    var uid = udata.pk || udata.id;
-    var edges = (udata.edge_owner_to_timeline_media && udata.edge_owner_to_timeline_media.edges) || [];
-    var recent = edges.slice(0, postCount).map(function(x) { return xPost(x.node || x); });
-    var profile = xProfile(udata);
+            try:
+                data = r.json()
+            except ValueError:
+                data = {"raw": r.text[:2000]}
 
-    var result = Object.assign({}, profile, {
-      recent_posts: recent, posts_fetched: recent.length,
-      posts_total: safeNum(udata.edge_owner_to_timeline_media ? udata.edge_owner_to_timeline_media.count : null),
-      has_more_posts: safeBool(udata.edge_owner_to_timeline_media && udata.edge_owner_to_timeline_media.page_info && udata.edge_owner_to_timeline_media.page_info.has_next_page),
-      next_cursor: safeStr(udata.edge_owner_to_timeline_media && udata.edge_owner_to_timeline_media.page_info && udata.edge_owner_to_timeline_media.page_info.end_cursor)
-    });
+            return {"data": data, "proxy_used": proxy, "attempts": attempts}
 
-    if (wantHL || wantST) {
-      try {
-        var hlStR = await fetch("https://www.instagram.com/graphql/query/?query_id=9957820854288654&user_id=" + encodeURIComponent(uid) + "&include_chaining=false&include_reel=" + (wantST ? "true" : "false") + "&include_suggested_users=false&include_logged_out_extras=true&include_live_status=false&include_highlight_reels=" + (wantHL ? "true" : "false"), { headers: apiHeaders });
-        if (hlStR.ok) { var hlStD = await hlStR.json(); if (hlStD && hlStD.data && hlStD.data.user) { var hlStU = hlStD.data.user; if (wantHL && hlStU.edge_highlight_reels) result.highlights = xHighlights(hlStU.edge_highlight_reels.edges); if (wantST && hlStU.reel) result.stories = xStories(hlStU); } }
-      } catch (e) {}
-    }
+        except Exception as e:
+            mark_proxy_dead(proxy)
+            print(f"[PROXY] ✗ {proxy} → {e}")
+            continue
 
-    result.fetched_at = new Date().toISOString();
-    return j(result);
+    # Fallback: direct fetch
+    print("[PROXY] All proxies failed → direct fallback")
+    try:
+        r = requests.get(target_url, timeout=20,
+                         headers={"User-Agent": "Mozilla/5.0 OSINT-Client"})
+        try:
+            data = r.json()
+        except ValueError:
+            data = {"raw": r.text[:2000]}
+        return {"data": data, "proxy_used": "direct_fallback", "attempts": attempts}
+    except Exception as e:
+        raise RuntimeError(f"All proxies failed & direct fetch failed: {e}")
 
-  } catch (e) {
-    return j({ error: "fetch_failed", message: e.message }, 500);
-  }
-}
 
-// src by @ftgamer2 🐱‍👤
+# ==================== AUTH / RATE ====================
+def validate_key(api_key: str):
+    with LOCK:
+        rec = KEYS_DB.get(api_key)
+        if not rec:
+            now = time.time()
+            rec = {
+                "created_at": now,
+                "expires_at": now + VALIDITY_DAYS * 86400,
+                "active": True,
+            }
+            KEYS_DB[api_key] = rec
+        if not rec.get("active"):
+            return False, "API key disabled"
+        if time.time() > rec["expires_at"]:
+            return False, "API key expired (30 days limit)"
+        return True, "ok"
+
+
+def rate_check_and_inc(api_key: str, ip: str):
+    key = f"{api_key}:{ip}:{datetime.utcnow().strftime('%Y-%m-%d')}"
+    with LOCK:
+        used = RATE_DB.get(key, 0)
+        if used >= DAILY_LIMIT:
+            tomorrow = (datetime.utcnow() + timedelta(days=1)).replace(
+                hour=0, minute=0, second=0, microsecond=0)
+            return False, used, DAILY_LIMIT, tomorrow.isoformat() + "Z"
+        RATE_DB[key] = used + 1
+        return True, used + 1, DAILY_LIMIT, None
+
+
+def get_client_ip():
+    xff = request.headers.get("X-Forwarded-For", "")
+    if xff:
+        return xff.split(",")[0].strip()
+    return request.remote_addr or "unknown"
+
+
+# ==================== ROUTES ====================
+@app.route("/", methods=["GET"])
+def home():
+    return jsonify({
+        "status": True,
+        "service": "OSINT API Gateway (Render, live proxies)",
+        "usage": {
+            "tg_userid":   "/v1/lookup?key=KEY&userid=123456789",
+            "tg_username": "/v1/lookup?key=KEY&username=@username",
+            "deep_osint":  "/v1/lookup?key=KEY&query=919876543210",
+            "note": "10-digit number → auto 91 prefix",
+        },
+        "limits": {
+            "validity_days": VALIDITY_DAYS,
+            "daily_limit_per_ip": DAILY_LIMIT,
+        },
+        "proxies": {
+            "live": len(PROXY_STATE["live"]),
+            "dead": len(PROXY_STATE["dead"]),
+        },
+    })
+
+
+@app.route("/v1/lookup", methods=["GET"])
+def lookup():
+    try:
+        api_key = request.args.get("key")
+        if not api_key:
+            return jsonify({"status": False, "error": "Missing key"}), 401
+
+        ok, reason = validate_key(api_key)
+        if not ok:
+            return jsonify({"status": False, "error": reason}), 403
+
+        ip = get_client_ip()
+        allowed, used, limit, reset_at = rate_check_and_inc(api_key, ip)
+        if not allowed:
+            return jsonify({
+                "status": False,
+                "error": f"Daily limit reached ({limit}/IP)",
+                "reset_at": reset_at,
+            }), 429
+
+        # Lazy proxy refresh (won't block unless empty)
+        refresh_proxies_if_needed()
+
+        # Route
+        userid = request.args.get("userid")
+        username = request.args.get("username")
+        query = request.args.get("query")
+
+        if userid:
+            api_type = "tg_userid_to_num"
+            target = f"{TG_NUM_API}?key=1month&userid={requests.utils.quote(userid)}"
+        elif username:
+            api_type = "tg_username_to_num"
+            target = f"{TG_NUM_API}?key=1month&username={requests.utils.quote(username)}"
+        elif query:
+            q = query.strip()
+            if q.isdigit() and len(q) == 10:
+                q = "91" + q
+            api_type = "deep_osint"
+            target = f"{DEEP_API}?key=1month&query={requests.utils.quote(q)}"
+        else:
+            return jsonify({"status": False, "error": "Missing param: userid / username / query"}), 400
+
+        result = fetch_with_proxy_rotation(target)
+
+        return jsonify({
+            "status": True,
+            "api_type": api_type,
+            "client_ip": ip,
+            "requests_today": used,
+            "requests_left": limit - used,
+            "proxy_used": result["proxy_used"],
+            "proxy_attempts": result["attempts"],
+            "data": result["data"],
+        })
+
+    except Exception as e:
+        return jsonify({"status": False, "error": str(e)}), 500
+
+
+@app.route("/admin/refresh_proxies", methods=["POST"])
+def admin_refresh_proxies():
+    token = request.headers.get("X-Admin-Token", "")
+    if token != os.environ.get("ADMIN_TOKEN", ""):
+        return jsonify({"status": False, "error": "forbidden"}), 403
+    refresh_proxies_if_needed(force=True)
+    return jsonify({
+        "status": True,
+        "live": len(PROXY_STATE["live"]),
+        "dead": len(PROXY_STATE["dead"]),
+    })
+
+
+@app.route("/admin/stats", methods=["GET"])
+def admin_stats():
+    token = request.headers.get("X-Admin-Token", "")
+    if token != os.environ.get("ADMIN_TOKEN", ""):
+        return jsonify({"status": False, "error": "forbidden"}), 403
+    with LOCK:
+        return jsonify({
+            "status": True,
+            "proxies_live": len(PROXY_STATE["live"]),
+            "proxies_dead": list(PROXY_STATE["dead"])[:50],
+            "proxy_index": PROXY_STATE["index"],
+            "last_fetch": PROXY_STATE["last_fetch"],
+            "keys": len(KEYS_DB),
+            "rate_entries": len(RATE_DB),
+        })
+
+
+# ==================== BACKGROUND REFRESHER ====================
+def _bg_proxy_refresher():
+    """Daemon thread: periodically refresh proxy pool."""
+    while True:
+        try:
+            refresh_proxies_if_needed()
+        except Exception as e:
+            print(f"[BG] refresh error: {e}")
+        time.sleep(60)
+
+
+# ==================== RUN ====================
+# Bootstrap proxies once at import (so gunicorn workers have them)
+try:
+    refresh_proxies_if_needed(force=True)
+except Exception as e:
+    print(f"[BOOT] proxy bootstrap failed: {e}")
+
+if os.environ.get("RUN_BG_REFRESH", "1") == "1":
+    import threading
+    threading.Thread(target=_bg_proxy_refresher, daemon=True).start()
+
+
+if __name__ == "__main__":
+    port = int(os.environ.get("PORT", 10000))
+    app.run(host="0.0.0.0", port=port)
